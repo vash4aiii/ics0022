@@ -1,1 +1,4 @@
 vault.json
+vault.json.tmp
+pwman.log
+__pycache__/
