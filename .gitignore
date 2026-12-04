@@ -1,4 +1,6 @@
 vault.json
 vault.json.tmp
+vault.json.lock
+*.lock
 pwman.log
 __pycache__/
