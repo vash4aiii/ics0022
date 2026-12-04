@@ -60,6 +60,7 @@ class VaultTestCase(unittest.TestCase):
         with mock.patch("getpass.getpass", lambda prompt="": next(secrets)), \
                 mock.patch("builtins.input", lambda prompt="": next(inputs)), \
                 mock.patch.object(pmanage, "copy_to_clipboard", return_value=True), \
+                mock.patch("time.sleep"), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = pmanage.main(argv)
         return code, out.getvalue(), err.getvalue()
@@ -477,7 +478,7 @@ class LoggingTests(VaultTestCase):
         self.run_cli(["--user", "alice", "get", "github"], ["wrong-" + ALICE_MASTER])
         self.run_cli(["--user", "alice", "add", "bad"], [ALICE_MASTER, "a\x00" + SECRET],
                      ["alice"])
-        self.run_cli(["--user", "alice", "delete", "github"], [ALICE_MASTER])
+        self.run_cli(["--user", "alice", "delete", "github"], [ALICE_MASTER], ["yes"])
 
     def test_key_events_are_logged_as_json(self):
         self.full_cli_session()
@@ -486,8 +487,11 @@ class LoggingTests(VaultTestCase):
                       "record_read", "login_failed", "invalid_input", "record_deleted"):
             self.assertIn(event, events)
         for entry in self.log_events():
-            self.assertTrue({"ts", "level", "event"} <= set(entry))
-            self.assertTrue(set(entry) <= {"ts", "level", "event", "user", "entry", "reason"})
+            self.assertTrue({"ts", "level", "event", "outcome", "sid", "source"} <= set(entry))
+            self.assertTrue(set(entry) <= {"ts", "level", "event", "outcome", "sid", "source",
+                                           "user", "entry", "reason"})
+            self.assertEqual(entry["outcome"],
+                             "success" if entry["level"] == "INFO" else "failure")
 
     def test_no_secret_is_ever_written_to_the_log(self):
         self.full_cli_session()
@@ -546,6 +550,454 @@ class LoggingTests(VaultTestCase):
         self.assertNotIn(SECRET, self.read_file(self.logfile))
         last = self.log_events()[-1]
         self.assertEqual((last["event"], last["reason"]), ("unexpected_error", "RuntimeError"))
+
+
+# ---- update, master password change, generator (final version) ---------------
+
+class UpdateTests(VaultTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.register("alice", ALICE_MASTER)
+        self.register("bob", BOB_MASTER)
+        with self.session() as s:
+            s.add("github", "alice", SECRET)
+
+    def test_update_username_password_or_both(self):
+        with self.session() as s:
+            self.assertTrue(s.update("github", username="alice2"))
+            self.assertEqual(s.get("github"), ("alice2", SECRET))
+            self.assertTrue(s.update("github", password="new-secret"))
+            self.assertTrue(s.update("github", "alice3", "newer-secret"))
+        with self.session() as s:
+            self.assertEqual(s.get("github"), ("alice3", "newer-secret"))
+
+    def test_update_without_changes_does_not_save(self):
+        before = self.read_file(self.vault)
+        with self.session() as s:
+            self.assertFalse(s.update("github"))
+            self.assertFalse(s.update("github", "alice", SECRET))
+        self.assertEqual(self.read_file(self.vault), before)
+
+    def test_update_validates_input(self):
+        with self.session() as s:
+            for kwargs in ({"username": "a\nb"}, {"username": "u" * 101},
+                           {"password": ""}, {"password": "a\x00b"}):
+                with self.subTest(**kwargs), self.assertRaises(pmanage.ValidationError):
+                    s.update("github", **kwargs)
+            with self.assertRaises(pmanage.ValidationError):
+                s.update("../github", password="x")
+            with self.assertRaises(pmanage.AppError):
+                s.update("missing", password="x")
+            self.assertEqual(s.get("github"), ("alice", SECRET))
+
+    def test_update_of_foreign_record_is_denied_and_logged(self):
+        with self.session("bob", BOB_MASTER) as s:
+            with self.assertRaises(pmanage.AppError):
+                s.update("github", password="hijack")        # not in bob's vault
+            s._records["github"] = {"owner": "alice", "username": "alice", "password": SECRET}
+            with self.assertRaises(pmanage.AccessDenied):
+                s.update("github", password="hijack")
+        denied = [e for e in self.log_events() if e["event"] == "access_denied"]
+        self.assertEqual([(e["user"], e["reason"]) for e in denied], [("bob", "update")])
+
+    def test_update_is_logged_without_values(self):
+        with self.session() as s:
+            s.update("github", "alice-new", "brand-new-secret")
+        event = [e for e in self.log_events() if e["event"] == "record_updated"][-1]
+        self.assertEqual((event["entry"], event["reason"]), ("github", "password+username"))
+        log_text = self.read_file(self.logfile)
+        self.assertNotIn("brand-new-secret", log_text)
+        self.assertNotIn("alice-new", log_text)
+
+    def test_cli_update_enter_keeps_values(self):
+        code, out, _ = self.run_cli(["--user", "alice", "update", "github"],
+                                    [ALICE_MASTER, "changed-secret", "changed-secret"], [""])
+        self.assertEqual(code, 0)
+        self.assertIn("Updated 'github'", out)
+        with self.session() as s:
+            self.assertEqual(s.get("github"), ("alice", "changed-secret"))
+        code, out, _ = self.run_cli(["--user", "alice", "update", "github"],
+                                    [ALICE_MASTER, ""], [""])
+        self.assertEqual((code, out.strip()), (0, "Nothing changed."))
+
+    def test_cli_update_password_mismatch(self):
+        code, _, err = self.run_cli(["--user", "alice", "update", "github"],
+                                    [ALICE_MASTER, "one-secret", "other-secret"], [""])
+        self.assertEqual(code, 1)
+        self.assertIn("do not match", err)
+        with self.session() as s:
+            self.assertEqual(s.get("github"), ("alice", SECRET))
+
+    def test_cli_update_of_missing_entry_fails_before_prompting(self):
+        code, _, err = self.run_cli(["--user", "alice", "update", "nothing"], [ALICE_MASTER])
+        self.assertEqual(code, 1)
+        self.assertIn("no entry named 'nothing'", err)
+
+    def test_failed_save_leaves_session_unchanged(self):
+        with self.session() as s:
+            with mock.patch.object(pmanage, "write_users",
+                                   side_effect=pmanage.VaultError("x")):
+                with self.assertRaises(pmanage.VaultError):
+                    s.update("github", password="not-saved")
+                with self.assertRaises(pmanage.VaultError):
+                    s.delete("github")
+            self.assertEqual(s.get("github"), ("alice", SECRET))
+
+
+class DeleteConfirmationTests(VaultTestCase):
+
+    def test_delete_needs_confirmation(self):
+        self.register()
+        with self.session() as s:
+            s.add("github", "alice", SECRET)
+        code, out, _ = self.run_cli(["--user", "alice", "delete", "github"],
+                                    [ALICE_MASTER], ["no"])
+        self.assertEqual((code, out.strip()), (0, "Not deleted."))
+        code, out, _ = self.run_cli(["--user", "alice", "delete", "--yes", "github"],
+                                    [ALICE_MASTER])
+        self.assertEqual(code, 0)
+        with self.session() as s:
+            self.assertEqual(s.list(), [])
+
+
+class MasterPasswordChangeTests(VaultTestCase):
+
+    NEW_MASTER = "alice-NEW-master-3"
+
+    def setUp(self):
+        super().setUp()
+        self.register("alice", ALICE_MASTER)
+        self.register("bob", BOB_MASTER)
+        with self.session() as s:
+            s.add("github", "alice", SECRET)
+
+    def section(self, user="alice"):
+        with open(self.vault, encoding="utf-8") as f:
+            return json.load(f)["users"][user]
+
+    def test_new_password_works_old_one_does_not(self):
+        old_salt, bob_before = self.section()["salt"], self.section("bob")
+        with self.session() as s:
+            s.change_master_password(pw(self.NEW_MASTER))
+            s.add("gitlab", "alice", "second")          # session keeps working
+        with self.assertRaises(pmanage.AuthError):
+            self.session()
+        with self.session(master=self.NEW_MASTER) as s:
+            self.assertEqual(s.get("github"), ("alice", SECRET))
+            self.assertEqual(s.get("gitlab"), ("alice", "second"))
+        self.assertNotEqual(self.section()["salt"], old_salt)
+        self.assertEqual(self.section("bob"), bob_before)
+        self.assertIn("master_password_changed", [e["event"] for e in self.log_events()])
+
+    def test_old_and_unused_keys_are_wiped(self):
+        with self.session() as s:
+            old_key = s._key
+            s.change_master_password(pw(self.NEW_MASTER))
+            self.assertEqual(old_key, bytearray(32))
+            new_key = s._key
+            self.assertNotEqual(new_key, bytearray(32))
+        self.assertEqual(new_key, bytearray(32))
+
+        keys = []
+        real = pmanage.derive_key
+
+        def capture(*a):
+            keys.append(real(*a))
+            return keys[-1]
+        with self.session(master=self.NEW_MASTER) as s, \
+                mock.patch.object(pmanage, "derive_key", capture), \
+                mock.patch.object(pmanage, "write_users", side_effect=pmanage.VaultError()):
+            with self.assertRaises(pmanage.VaultError):
+                s.change_master_password(pw("never-saved-pass"))
+            self.assertEqual(keys, [bytearray(32)])     # failed change: new key wiped
+            self.assertEqual(s.get("github"), ("alice", SECRET))
+
+    def test_cli_passwd(self):
+        code, out, _ = self.run_cli(["--user", "alice", "passwd"],
+                                    [ALICE_MASTER, self.NEW_MASTER, self.NEW_MASTER])
+        self.assertEqual((code, out.strip()), (0, "Master password changed."))
+        code, _, err = self.run_cli(["--user", "alice", "passwd"],
+                                    [self.NEW_MASTER, "short", "short"])
+        self.assertEqual(code, 1)
+        self.assertIn("invalid master password", err)
+        code, _, err = self.run_cli(["--user", "alice", "passwd"],
+                                    [self.NEW_MASTER, "first-new-pass", "second-new-pass"])
+        self.assertIn("do not match", err)
+        with self.session(master=self.NEW_MASTER) as s:
+            self.assertEqual(s.get("github"), ("alice", SECRET))
+        self.assertNotIn(self.NEW_MASTER, self.read_file(self.logfile))
+
+
+class GeneratorTests(VaultTestCase):
+
+    def test_length_and_character_classes(self):
+        for length in (12, 20, 128):
+            password = pmanage.generate_password(length)
+            self.assertEqual(len(password), length)
+            self.assertTrue(any(c.islower() for c in password))
+            self.assertTrue(any(c.isupper() for c in password))
+            self.assertTrue(any(c.isdigit() for c in password))
+            self.assertTrue(any(not c.isalnum() for c in password))
+            pmanage.validate_password(password)
+
+    def test_passwords_are_unique_and_use_the_csprng(self):
+        self.assertEqual(len({pmanage.generate_password() for _ in range(200)}), 200)
+        with mock.patch("secrets.choice", wraps=pmanage.secrets.choice) as choice:
+            pmanage.generate_password(16)
+        self.assertGreaterEqual(choice.call_count, 16)
+
+    def test_invalid_lengths(self):
+        for length in (0, 11, 129):
+            with self.assertRaises(pmanage.AppError):
+                pmanage.generate_password(length)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            pmanage.build_parser().parse_args(["--user", "a", "add", "x", "--generate", "5"])
+
+    def test_cli_add_and_update_with_generated_password(self):
+        self.register()
+        code, out, err = self.run_cli(["--user", "alice", "add", "github", "--generate", "32"],
+                                      [ALICE_MASTER], ["alice"])
+        self.assertEqual(code, 0)
+        with self.session() as s:
+            generated = s.get("github")[1]
+        self.assertEqual(len(generated), 32)
+        self.assertNotIn(generated, out + err + self.read_file(self.logfile))
+        self.run_cli(["--user", "alice", "update", "github", "--generate"], [ALICE_MASTER], [""])
+        with self.session() as s:
+            self.assertEqual(len(s.get("github")[1]), pmanage.GENERATED_DEFAULT)
+            self.assertNotEqual(s.get("github")[1], generated)
+
+
+# ---- online guessing: lockout after repeated failures -------------------------
+
+class LockoutTests(VaultTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.register()
+        self.clock = 1_000_000
+        patcher = mock.patch.object(pmanage, "_now", lambda: self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def fail(self, times):
+        for _ in range(times):
+            with self.assertRaises(pmanage.AuthError):
+                self.session(master="wrong-password")
+
+    def counters(self):
+        with open(self.vault, encoding="utf-8") as f:
+            section = json.load(f)["users"]["alice"]
+        return section["failures"], section["locked_until"]
+
+    def test_account_locks_after_max_failures(self):
+        self.fail(pmanage.MAX_FAILURES - 1)
+        self.assertEqual(self.counters(), (4, 0))
+        self.fail(1)
+        self.assertEqual(self.counters(), (5, self.clock + pmanage.LOCKOUT_BASE))
+        with mock.patch.object(pmanage, "derive_key") as derive:
+            with self.assertRaises(pmanage.LockedOut) as cm:
+                self.session()                          # even the right password
+        derive.assert_not_called()                      # no work, no oracle
+        self.assertEqual(cm.exception.seconds, pmanage.LOCKOUT_BASE)
+        events = [e["event"] for e in self.log_events()]
+        self.assertIn("account_locked", events)
+        self.assertIn("login_blocked", events)
+
+    def test_lock_expires_and_success_resets_counter(self):
+        self.fail(pmanage.MAX_FAILURES)
+        self.clock += pmanage.LOCKOUT_BASE
+        with self.session():
+            pass
+        self.assertEqual(self.counters(), (0, 0))
+
+    def test_success_before_limit_resets_counter(self):
+        self.fail(3)
+        with self.session():
+            pass
+        self.fail(3)
+        self.assertEqual(self.counters(), (3, 0))
+
+    def test_lockout_doubles_up_to_the_maximum(self):
+        self.assertEqual([pmanage.lockout_seconds(n) for n in range(4, 9)],
+                         [0, 30, 60, 120, 240])
+        self.assertEqual(pmanage.lockout_seconds(50), pmanage.LOCKOUT_MAX)
+        self.fail(pmanage.MAX_FAILURES)
+        self.clock += pmanage.LOCKOUT_BASE
+        self.fail(1)
+        self.assertEqual(self.counters(), (6, self.clock + 2 * pmanage.LOCKOUT_BASE))
+
+    def test_lock_time_far_in_the_future_is_capped(self):
+        with open(self.vault, encoding="utf-8") as f:
+            data = json.load(f)
+        data["users"]["alice"]["locked_until"] = self.clock + 10**9
+        with open(self.vault, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        with self.assertRaises(pmanage.LockedOut) as cm:
+            self.session()
+        self.assertEqual(cm.exception.seconds, pmanage.LOCKOUT_MAX)
+
+    def test_cli_message(self):
+        self.fail(pmanage.MAX_FAILURES)
+        code, _, err = self.run_cli(["--user", "alice", "list"], [ALICE_MASTER])
+        self.assertEqual(code, 1)
+        self.assertEqual(err.strip(), "Error: too many failed attempts - try again in 30 s")
+
+    def test_counters_in_the_file_are_validated(self):
+        with open(self.vault, encoding="utf-8") as f:
+            good = json.load(f)
+        for value in (-1, True, "5", 1.5, None, 10**7):
+            with self.subTest(value=value):
+                bad = json.loads(json.dumps(good))
+                bad["users"]["alice"]["failures"] = value
+                with open(self.vault, "w", encoding="utf-8") as f:
+                    json.dump(bad, f)
+                with self.assertRaises(pmanage.VaultError):
+                    self.session()
+
+
+class VaultFormatTests(VaultTestCase):
+
+    def test_version_2_vault_is_read_and_upgraded(self):
+        self.register()
+        with self.session() as s:
+            s.add("github", "alice", SECRET)
+        with open(self.vault, encoding="utf-8") as f:
+            data = json.load(f)
+        data["version"] = 2
+        for section in data["users"].values():
+            del section["failures"], section["locked_until"]
+        with open(self.vault, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        with self.session() as s:
+            self.assertEqual(s.get("github"), ("alice", SECRET))
+            s.add("gitlab", "alice", "x")
+        with open(self.vault, encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertEqual(data["version"], 3)
+        self.assertEqual(set(data["users"]["alice"]), pmanage.SECTION_KEYS)
+
+    def test_version_2_with_version_3_keys_is_rejected(self):
+        self.register()
+        with open(self.vault, encoding="utf-8") as f:
+            data = json.load(f)
+        data["version"] = 2
+        with open(self.vault, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        with self.assertRaises(pmanage.VaultError):
+            self.session()
+
+
+# ---- concurrent use of one vault ---------------------------------------------
+
+class ConcurrencyTests(VaultTestCase):
+
+    def test_stale_session_cannot_overwrite_newer_changes(self):
+        self.register()
+        first, second = self.session(), self.session()
+        try:
+            first.add("github", "alice", SECRET)
+            with self.assertRaises(pmanage.AppError) as cm:
+                second.add("gitlab", "alice", "lost update")
+            self.assertIn("changed by another pwman process", cm.exception.message)
+        finally:
+            first.close()
+            second.close()
+        with self.session() as s:
+            self.assertEqual([n for n, _ in s.list()], ["github"])
+
+    def test_session_can_save_repeatedly(self):
+        self.register()
+        with self.session() as s:
+            for i in range(3):
+                s.add(f"site{i}", "alice", SECRET)
+            s.update("site0", password="other")
+            s.delete("site1")
+        with self.session() as s:
+            self.assertEqual([n for n, _ in s.list()], ["site0", "site2"])
+
+    def test_writer_waits_for_the_lock_and_gives_up_cleanly(self):
+        if os.name != "posix":
+            self.skipTest("uses fcntl")
+        import fcntl
+        self.register()
+        fd = os.open(self.vault + ".lock", os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX)          # another process holds the lock
+        try:
+            with mock.patch.object(pmanage, "LOCK_TIMEOUT", 0.3):
+                with self.assertRaises(pmanage.AppError) as cm:
+                    self.register("bob", BOB_MASTER)
+            self.assertIn("in use by another pwman process", cm.exception.message)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+        self.register("bob", BOB_MASTER)        # works once the lock is free
+        self.assertEqual(os.stat(self.vault + ".lock").st_mode & 0o777, 0o600)
+
+
+# ---- clipboard ----------------------------------------------------------------
+
+class ClipboardTests(VaultTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.register()
+        with self.session() as s:
+            s.add("github", "alice", SECRET)
+
+    def run_get(self, extra=(), sleep=None):
+        clipboard = []
+        out, err = io.StringIO(), io.StringIO()
+        secrets_iter = iter([ALICE_MASTER])
+        with mock.patch("getpass.getpass", lambda prompt="": next(secrets_iter)), \
+                mock.patch.object(pmanage, "copy_to_clipboard",
+                                  side_effect=lambda t: clipboard.append(t) or True), \
+                mock.patch("time.sleep", side_effect=sleep) as sleeper, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = pmanage.main(["--vault", self.vault, "--log", self.logfile,
+                                 "--user", "alice", "get", "github", *extra])
+        return code, clipboard, sleeper, out.getvalue()
+
+    def test_clipboard_is_cleared_after_the_timeout(self):
+        code, clipboard, sleeper, out = self.run_get()
+        self.assertEqual(code, 0)
+        self.assertEqual(clipboard, [SECRET, ""])
+        sleeper.assert_called_once_with(pmanage.CLIPBOARD_CLEAR_DEFAULT)
+        self.assertIn("Clipboard cleared.", out)
+        self.assertNotIn(SECRET, out)
+
+    def test_custom_and_disabled_timeout(self):
+        _, clipboard, sleeper, _ = self.run_get(["--clear-after", "5"])
+        sleeper.assert_called_once_with(5)
+        self.assertEqual(clipboard[-1], "")
+        _, clipboard, sleeper, _ = self.run_get(["--clear-after", "0"])
+        sleeper.assert_not_called()
+        self.assertEqual(clipboard, [SECRET])
+        for bad in ("-1", "601", "abc"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                pmanage.build_parser().parse_args(
+                    ["--user", "a", "get", "x", "--clear-after", bad])
+
+    def test_ctrl_c_clears_at_once(self):
+        code, clipboard, _, _ = self.run_get(sleep=KeyboardInterrupt)
+        self.assertEqual(code, 0)
+        self.assertEqual(clipboard, [SECRET, ""])
+
+    def test_key_is_wiped_before_waiting(self):
+        keys = []
+        real = pmanage.derive_key
+
+        def capture(*a):
+            keys.append(real(*a))
+            return keys[-1]
+
+        def check_key(_seconds):
+            self.assertEqual(keys, [bytearray(32)])
+        with mock.patch.object(pmanage, "derive_key", capture):
+            code, _, sleeper, _ = self.run_get(sleep=check_key)
+        self.assertEqual(code, 0)
+        sleeper.assert_called_once()
 
 
 if __name__ == "__main__":
